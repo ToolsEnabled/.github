@@ -1,19 +1,17 @@
 name: Suggest an improvement
-description: An idea, a missing feature or something that could be easier.
+description: An idea, missing workflow, or polish suggestion for TEHarness or another ToolsEnabled project.
 labels: ["enhancement", "needs-triage"]
 body:
   - type: dropdown
     id: product
     attributes:
-      label: Which product?
+      label: Which project?
       options:
-        - TEAA (local MCP connection)
-        - TEAA + FRA + Hub
-        - Hosted service at toolsenabled.ai
-        - Self-hosted server
-        - Fleet
-        - ToolsEngine
-        - Knowledge
+        - TEHarness (terminal harness)
+        - TEHarness Connect / self-hosted relay
+        - Hosted TECI / TE Orch API preview
+        - Benchmarks / research tools
+        - Earlier open-source repo (TEAA, Fleet, ToolsEngine, Knowledge)
         - Website or documentation
         - Something else
     validations:
@@ -22,7 +20,7 @@ body:
     id: goal
     attributes:
       label: What are you trying to do?
-      description: The task or problem, in your own words.
+      description: Describe the workflow or problem in your own words.
     validations:
       required: true
   - type: textarea
