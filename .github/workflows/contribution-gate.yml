@@ -1,0 +1,702 @@
+name: Contribution Gate
+
+# Reusable fork-PR-safe governance & hygiene gate for ToolsEnabled public repos.
+# - Runs with strictly read-only permissions (contents: read) and ZERO secrets.
+# - External contributors can open fork PRs smoothly without internal tooling.
+# - Loads Task Packets strictly from PR_BASE_SHA (never untrusted PR head),
+#   fails closed when diff range cannot be computed, scans diff + PR metadata,
+#   handles non-ASCII paths cleanly (-z), and writes an Owner Assessment Summary.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      default_max_files:
+        description: Soft advisory limit on changed files when no Task Packet is referenced
+        required: false
+        type: number
+        default: 25
+      default_max_changed_lines:
+        description: Soft advisory limit on changed lines (added + deleted) when no Task Packet is referenced
+        required: false
+        type: number
+        default: 1500
+      strict_pr_template:
+        description: Fail CI when required PR template checkboxes are unchecked (default advisory for external friendliness)
+        required: false
+        type: boolean
+        default: false
+      require_task_packet:
+        description: Require a valid Task Packet JSON reference for every PR
+        required: false
+        type: boolean
+        default: false
+      owner_handle:
+        description: Repository owner handle required for final assessment and approval
+        required: false
+        type: string
+        default: "@JoshuaPinckard"
+      verify_command:
+        description: Optional repo-defined offline verification command to execute after gate checks
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contribution-gate-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contribution-gate:
+    name: Contribution Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout PR revision (read-only, no credentials persisted)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Run contribution gate & build Owner Assessment Summary
+        id: gate
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name || '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login || github.actor }}
+          PR_AUTHOR_ASSOC: ${{ github.event.pull_request.author_association || 'UNKNOWN' }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
+          PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name || github.repository }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          IS_FORK: ${{ github.event.pull_request.number != '' && github.event.pull_request.head.repo.full_name != github.repository }}
+          DEFAULT_MAX_FILES: ${{ inputs.default_max_files || 25 }}
+          DEFAULT_MAX_CHANGED_LINES: ${{ inputs.default_max_changed_lines || 1500 }}
+          STRICT_PR_TEMPLATE: ${{ inputs.strict_pr_template || false }}
+          REQUIRE_TASK_PACKET: ${{ inputs.require_task_packet || false }}
+          OWNER_HANDLE: ${{ inputs.owner_handle || '@JoshuaPinckard' }}
+        run: |
+          python3 - << 'PYEOF'
+          import fnmatch
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          # Deterministic, zero-secret PR rail checker for ToolsEnabled repos
+          SALT = "te-public-boundary-v1:"
+          # Non-reversible salted SHA-256 digests of restricted public-boundary terms/symbols
+          BOUNDARY_DIGESTS = {
+              "b737454b698fb1a61b7b5255", "c9f8d916a658a9eb41bd6369", "9e2a1c8de589b1acc6576e6b",
+              "dab6e341ca0a450dfd34087d", "041e72524fd8a2cf8a73fb36", "15e4517a74bfd7eafeb0324f",
+              "b1f2201c70d69a0f3bca34d9", "a69fcf2e1c8d88f8473f40c3", "65c04e931e46f90d01f860c5",
+              "3a56410da9aafe198399032a", "47f93b163833f34f9ced7afc", "142b2e347d1ed1eb2480a5d1",
+          }
+
+          PLACEHOLDER_USERS = {
+              "user", "username", "you", "yourname", "runner", "ubuntu",
+              "ci", "actions", "example", "developer", "dev", "alice", "bob",
+              "admin", "root", "nobody", "guest", "test", "testuser",
+              "linuxbrew", "shared",
+          }
+
+          LOCKFILE_BASENAMES = {
+              "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+              "Cargo.lock", "poetry.lock", "uv.lock", "npm-shrinkwrap.json",
+          }
+
+          DISALLOWED_FILE_PATTERNS = [
+              re.compile(r"(^|/)\.env($|\.(?!example$|sample$|template$))", re.I),
+              re.compile(r"\.(pem|key|p12|pfx|jks|keystore|pyc|pyo)$", re.I),
+          ]
+
+          SECRET_PATTERNS = [
+              ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+              ("api-secret-key", re.compile(r"\bsk-(?:live|test|proj|ant-api[0-9]{2}-)?[A-Za-z0-9_-]{20,}\b")),
+              ("stripe-secret-key", re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b")),
+              ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("private-key-header", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
+              ("hardcoded-credential", re.compile(
+                  r"""(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)\s*[:=]\s*["'][A-Za-z0-9_./+=-]{24,}["']"""
+              )),
+          ]
+
+          LOCAL_PATH_RE = re.compile(
+              r"""(?<![A-Za-z0-9_])(?:/home/([A-Za-z0-9._-]+)|/Users/([A-Za-z0-9._-]+)|C:\\+Users\\+([A-Za-z0-9._-]+))(?![A-Za-z0-9._-])"""
+          )
+          CGNAT_IP_RE = re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
+          CONSUMER_EMAIL_RE = re.compile(
+              r"\b([A-Za-z0-9._%+-]+)@(?:gmail|hotmail|outlook|yahoo|icloud|proton|protonmail|live|msn)\.[A-Za-z]{2,}\b",
+              re.I,
+          )
+          # Exclude module/attribute/namespace-qualified stdlib/scientific calls (e.g., mod.fn(x), ns::fn(x))
+          MATH_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.:>])([a-z]+\(x\))")
+
+          SENSITIVE_PATH_PREFIXES = (
+              ".github/", "CODEOWNERS", "LICENSE", "SECURITY.md",
+              "CONTRIBUTING.md", "package.json", "packaging/", "scripts/",
+          )
+
+          def run_git(args):
+              proc = subprocess.run(["git"] + args, capture_output=True, text=True)
+              if proc.returncode != 0:
+                  return None
+              return proc.stdout
+
+          def digest(token):
+              return hashlib.sha256((SALT + token).encode("utf-8")).hexdigest()[:24]
+
+          def sanitize_token(token, max_len=48):
+              cleaned = re.sub(r"[\r\n\t`]+", " ", str(token)).strip()
+              cleaned = re.sub(r"[^\x20-\x7e]", "?", cleaned)
+              return cleaned if len(cleaned) <= max_len else cleaned[:max_len - 3] + "..."
+
+          def redact_secret(label, raw_match):
+              if label == "private-key-header":
+                  return "<PRIVATE KEY HEADER>"
+              if label == "hardcoded-credential":
+                  key_name = re.split(r"[:=]", raw_match, maxsplit=1)[0].strip()
+                  return f"{sanitize_token(key_name, 24)}=<redacted>"
+              prefix = sanitize_token(raw_match[:4], 4)
+              return f"{prefix}...<redacted len={len(raw_match)}>"
+
+          def strip_dot_slash(path_str):
+              while path_str.startswith("./"):
+                  path_str = path_str[2:]
+              return path_str
+
+          def posix_glob_match(path_str, pattern):
+              norm_path = strip_dot_slash(path_str)
+              norm_pat = strip_dot_slash(pattern)
+              if fnmatch.fnmatch(norm_path, norm_pat):
+                  return True
+              if norm_pat.endswith("/**"):
+                  prefix = norm_pat[:-3].rstrip("/")
+                  return norm_path == prefix or norm_path.startswith(prefix + "/")
+              if "**/" in norm_pat:
+                  alt = norm_pat.replace("**/", "")
+                  if fnmatch.fnmatch(norm_path, alt):
+                      return True
+                  parts = norm_pat.split("**/")
+                  if len(parts) == 2 and parts[0] == "":
+                      return fnmatch.fnmatch(pathlib.PurePosixPath(norm_path).name, parts[1]) or fnmatch.fnmatch(norm_path, "*/" + parts[1])
+              return False
+
+          # Event & contributor classification
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+          pr_number = os.environ.get("PR_NUMBER", "").strip()
+          base_sha = os.environ.get("PR_BASE_SHA", "").strip()
+          head_sha = os.environ.get("PR_HEAD_SHA", "").strip() or "HEAD"
+          is_pull_request = (event_name == "pull_request") or bool(pr_number) or bool(base_sha)
+
+          head_repo = os.environ.get("PR_HEAD_REPO", "").strip()
+          base_repo = os.environ.get("PR_BASE_REPO", "").strip()
+          author = os.environ.get("PR_AUTHOR", "unknown").strip()
+          assoc = os.environ.get("PR_AUTHOR_ASSOC", "UNKNOWN").strip()
+          pr_body = os.environ.get("PR_BODY", "")
+          pr_title = os.environ.get("PR_TITLE", "")
+          owner_handle = os.environ.get("OWNER_HANDLE", "@JoshuaPinckard").strip() or "@JoshuaPinckard"
+          default_max_files = int(float(os.environ.get("DEFAULT_MAX_FILES", "25") or "25"))
+          default_max_lines = int(float(os.environ.get("DEFAULT_MAX_CHANGED_LINES", "1500") or "1500"))
+          strict_tpl = os.environ.get("STRICT_PR_TEMPLATE", "false").lower() == "true"
+          require_packet = os.environ.get("REQUIRE_TASK_PACKET", "false").lower() == "true"
+
+          is_fork_env = os.environ.get("IS_FORK", "").strip().lower()
+          if is_fork_env in {"true", "1", "yes"}:
+              is_fork = True
+          elif is_fork_env in {"false", "0", "no"}:
+              is_fork = False
+          else:
+              is_fork = bool(head_repo and base_repo and head_repo.lower() != base_repo.lower())
+
+          declared_internal = bool(re.search(r"-\s*\[[xX]\]\s*ToolsEnabled Agent", pr_body))
+          declared_external = bool(re.search(r"-\s*\[[xX]\]\s*External Contributor", pr_body))
+          if is_fork:
+              contributor_type = "External Fork Contributor"
+          elif declared_internal:
+              contributor_type = "ToolsEnabled Agent (Declared Internal)"
+          elif assoc in {"OWNER", "MEMBER", "COLLABORATOR"}:
+              contributor_type = f"Org Member / Collaborator ({assoc})"
+          elif declared_external:
+              contributor_type = "External Contributor"
+          else:
+              contributor_type = f"External / Community Contributor ({assoc})"
+
+          failures = []
+          advisories = []
+          owner_review_advisories = []
+          risk_flags = []
+          remediation = []
+
+          def resolve_diff_range():
+              if base_sha:
+                  if (
+                      run_git(["cat-file", "-e", f"{base_sha}^{{commit}}"]) is not None
+                      and run_git(["cat-file", "-e", f"{head_sha}^{{commit}}"]) is not None
+                      and run_git(["merge-base", base_sha, head_sha]) is not None
+                  ):
+                      return f"{base_sha}...{head_sha}", f"{base_sha}..{head_sha}"
+                  return None, None
+              if is_pull_request:
+                  return None, None
+              if run_git(["rev-parse", "--verify", "HEAD~1"]) is not None:
+                  return "HEAD~1..HEAD", "HEAD~1..HEAD"
+              return None, None
+
+          def read_base_file(rel_path):
+              """Load file strictly from trusted PR_BASE_SHA (never untrusted PR merge checkout)."""
+              norm = strip_dot_slash(rel_path)
+              if norm.startswith("/") or ".." in pathlib.PurePosixPath(norm).parts:
+                  return False, None, "traversal"
+              ref = None
+              if base_sha and run_git(["cat-file", "-e", f"{base_sha}^{{commit}}"]) is not None:
+                  ref = base_sha
+              elif not is_pull_request and run_git(["rev-parse", "--verify", "HEAD~1"]) is not None:
+                  ref = "HEAD~1"
+              if not ref:
+                  return False, None, "no_base_ref"
+              content = run_git(["show", f"{ref}:{norm}"])
+              if content is None:
+                  return False, None, "not_found"
+              return True, content, ref
+
+          diff_range, log_range = resolve_diff_range()
+          changed_files = []
+          renamed_from = {}
+          added_lines = 0
+          deleted_lines = 0
+          binary_files = []
+          lockfiles_touched = []
+
+          if diff_range is None:
+              failures.append("Could not compute PR diff range — check failed closed")
+              risk_flags.append("diff-range-unavailable")
+              remediation.append("Ensure full git history (`fetch-depth: 0`) and valid PR base/head SHAs are available.")
+          else:
+              numstat_z = run_git(["diff", "--numstat", "-z", diff_range])
+              if numstat_z is None:
+                  failures.append("Could not compute PR diff range — check failed closed")
+                  risk_flags.append("diff-range-unavailable")
+                  remediation.append("Ensure git diff can compute `--numstat -z` across the PR diff range.")
+              else:
+                  tokens = numstat_z.split("\0")
+                  idx = 0
+                  while idx < len(tokens):
+                      rec = tokens[idx]
+                      idx += 1
+                      if not rec:
+                          continue
+                      parts = rec.split("\t", 2)
+                      if len(parts) < 3:
+                          continue
+                      add_s, del_s, fpath = parts[0], parts[1], parts[2]
+                      if fpath == "":
+                          # Rename/copy in -z format: <add>\t<del>\t\0<old_path>\0<new_path>\0
+                          if idx + 1 < len(tokens):
+                              old_path = tokens[idx]
+                              fpath = tokens[idx + 1]
+                              idx += 2
+                              if old_path and old_path != fpath:
+                                  renamed_from[fpath] = old_path
+                          else:
+                              continue
+                      changed_files.append(fpath)
+                      if add_s == "-" or del_s == "-":
+                          binary_files.append(fpath)
+                      else:
+                          added_lines += int(add_s)
+                          deleted_lines += int(del_s)
+                      if pathlib.PurePosixPath(fpath).name in LOCKFILE_BASENAMES:
+                          lockfiles_touched.append(fpath)
+
+          total_changed_lines = added_lines + deleted_lines
+
+          # 1. Task Packet lookup (STRICTLY from trusted PR_BASE_SHA) & scope
+          packet_path = None
+          packet_data = None
+          packet_id_ref = None
+          packet_base_ref = None
+
+          m_file = re.search(r"\*\*Task Packet File[^*]*:\*\*\s*`?([^`\r\n]+)`?", pr_body)
+          if m_file:
+              cand = m_file.group(1).strip()
+              if cand.lower() not in {"none", "n/a", ""}:
+                  packet_path = cand
+
+          m_id = re.search(r"\*\*Task Packet / Issue ID:\*\*\s*`?([^`\r\n]+)`?", pr_body)
+          if m_id:
+              cand_id = m_id.group(1).strip()
+              if cand_id.lower() not in {"none", "n/a", ""}:
+                  packet_id_ref = cand_id
+                  if not packet_path and re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,79}$", cand_id):
+                      auto_cand = f".github/task-packets/{cand_id}.json"
+                      ok_auto, _auto_txt, _auto_ref = read_base_file(auto_cand)
+                      if ok_auto:
+                          packet_path = auto_cand
+
+          if packet_path:
+              norm_pkt = strip_dot_slash(packet_path)
+              if packet_path.startswith("/") or ".." in pathlib.PurePosixPath(packet_path).parts:
+                  failures.append(f"Invalid Task Packet path `{packet_path}` (path traversal rejected).")
+                  remediation.append("Use a repo-relative Task Packet path under `.github/task-packets/<taskId>.json`.")
+              else:
+                  ok_pkt, pkt_text, pkt_ref_or_err = read_base_file(norm_pkt)
+                  if not ok_pkt:
+                      if require_packet:
+                          failures.append(
+                              f"Required Task Packet file `{packet_path}` was not found in repository base commit (untrusted PR checkout files are ignored)."
+                          )
+                          remediation.append(
+                              f"Reference an existing Task Packet JSON committed on the base branch under `.github/task-packets/` (missing `{packet_path}`)."
+                          )
+                      else:
+                          advisories.append(
+                              f"Referenced Task Packet `{packet_path}` not found in base commit (untrusted PR checkout ignored); using soft diff guardrails."
+                          )
+                  else:
+                      packet_base_ref = pkt_ref_or_err
+                      if norm_pkt in changed_files:
+                          risk_flags.append(f"packet-modified-in-pr:{norm_pkt}")
+                          advisories.append(
+                              f"PR modified `{norm_pkt}`; gate enforced the trusted base-commit packet (`{packet_base_ref[:12]}`) rather than the PR's edited copy."
+                          )
+                      try:
+                          packet_data = json.loads(pkt_text)
+                      except Exception as exc:
+                          failures.append(f"Failed to parse base-commit Task Packet `{packet_path}`: {exc}")
+                          remediation.append(f"Fix JSON syntax in `{packet_path}` so it conforms to `task-packet.schema.json`.")
+          elif require_packet:
+              failures.append("Repository policy requires a valid Task Packet JSON reference.")
+              remediation.append("Reference a valid `.github/task-packets/<taskId>.json` in the PR description.")
+
+          if packet_data is not None:
+              req_keys = {
+                  "schemaVersion", "taskId", "repo", "tier", "allowedPaths",
+                  "forbiddenPaths", "maxFiles", "maxChangedLines",
+                  "verifyCommands", "stopConditions", "requiredGateLevel",
+                  "ownerApprovalRequired", "coauthorPolicy",
+              }
+              missing = sorted(req_keys - set(packet_data.keys()))
+              if missing:
+                  failures.append(f"Task Packet `{packet_path}` missing required v1 fields: {', '.join(missing)}.")
+                  remediation.append(f"Add missing schema v1 fields to `{packet_path}`.")
+              else:
+                  allowed = packet_data.get("allowedPaths") or []
+                  forbidden = packet_data.get("forbiddenPaths") or []
+                  max_f = int(packet_data.get("maxFiles", 5))
+                  max_l = int(packet_data.get("maxChangedLines", 250))
+                  allow_lock = bool(packet_data.get("allowLockfiles", False))
+                  allow_bin = bool(packet_data.get("allowBinaryFiles", False))
+
+                  out_of_scope = []
+                  forbidden_hits = []
+                  for fp in changed_files:
+                      src_fp = renamed_from.get(fp)
+                      if any(posix_glob_match(fp, pat) for pat in forbidden) or (
+                          src_fp and any(posix_glob_match(src_fp, pat) for pat in forbidden)
+                      ):
+                          forbidden_hits.append(fp)
+                      elif not any(posix_glob_match(fp, pat) for pat in allowed):
+                          out_of_scope.append(fp)
+
+                  if forbidden_hits:
+                      failures.append(f"Task Packet forbiddenPaths violated: {', '.join(forbidden_hits[:10])}")
+                      remediation.append(f"Revert edits to forbidden file(s): `git checkout -- {' '.join(forbidden_hits[:3])}`.")
+                  if out_of_scope:
+                      failures.append(f"Files edited outside Task Packet allowedPaths: {', '.join(out_of_scope[:10])}")
+                      remediation.append(f"Revert out-of-scope file(s) (`{', '.join(out_of_scope[:3])}`) or stop and escalate.")
+                  if len(changed_files) > max_f:
+                      failures.append(f"File count {len(changed_files)} exceeds Task Packet maxFiles={max_f}.")
+                      remediation.append(f"Trim diff to at most {max_f} file(s) matching allowedPaths.")
+                  if total_changed_lines > max_l:
+                      failures.append(f"Changed lines {total_changed_lines} (+{added_lines}/-{deleted_lines}) exceeds Task Packet maxChangedLines={max_l}.")
+                      remediation.append(f"Reduce total diff size to <= {max_l} changed lines.")
+                  if lockfiles_touched and not allow_lock:
+                      failures.append(f"Lockfile(s) modified while allowLockfiles=false: {', '.join(lockfiles_touched)}")
+                      remediation.append("Restore lockfile(s) unless the Task Packet sets `allowLockfiles: true`.")
+                  if binary_files and not allow_bin:
+                      failures.append(f"Binary file(s) modified while allowBinaryFiles=false: {', '.join(binary_files)}")
+                      remediation.append("Remove binary file changes unless the Task Packet sets `allowBinaryFiles: true`.")
+          else:
+              if len(changed_files) > default_max_files:
+                  advisories.append(f"Large PR: {len(changed_files)} files changed (soft guideline <= {default_max_files}).")
+                  risk_flags.append(f"large-file-count ({len(changed_files)})")
+              if total_changed_lines > default_max_lines:
+                  advisories.append(f"Large PR: {total_changed_lines} lines changed (soft guideline <= {default_max_lines}).")
+                  risk_flags.append(f"large-diff ({total_changed_lines} lines)")
+
+          # 2. Hygiene, Privacy, Secret & Public-Boundary Scan (diff + PR meta)
+          hygiene_hits = []
+          for fp in changed_files:
+              for pat in DISALLOWED_FILE_PATTERNS:
+                  if pat.search(fp):
+                      hygiene_hits.append(f"{fp}: disallowed sensitive/build artifact file [disallowed-file] (matched: `{sanitize_token(fp)}`)")
+                      break
+              if any(fp == pref or fp.startswith(pref) for pref in SENSITIVE_PATH_PREFIXES):
+                  risk_flags.append(f"sensitive-path:{fp}")
+
+          if lockfiles_touched:
+              risk_flags.append(f"lockfiles:{len(lockfiles_touched)}")
+          if binary_files:
+              risk_flags.append(f"binary-files:{len(binary_files)}")
+
+          def scan_line(loc, line):
+              for label, pat in SECRET_PATTERNS:
+                  m_sec = pat.search(line)
+                  if m_sec:
+                      hygiene_hits.append(
+                          f"{loc}: potential secret detected [{label}] (matched: `{redact_secret(label, m_sec.group(0))}`)"
+                      )
+
+              for m_lp in LOCAL_PATH_RE.finditer(line):
+                  uname = (m_lp.group(1) or m_lp.group(2) or m_lp.group(3) or "").lower()
+                  if uname and uname not in PLACEHOLDER_USERS:
+                      hygiene_hits.append(
+                          f"{loc}: personal local home path [local-home-path] (matched: `{sanitize_token(m_lp.group(0))}`)"
+                      )
+
+              for m_ip in CGNAT_IP_RE.finditer(line):
+                  msg = f"{loc}: private/CGNAT IP address [cgnat-ip] (matched: `{sanitize_token(m_ip.group(0))}`)"
+                  if is_fork:
+                      owner_review_advisories.append(msg)
+                  else:
+                      hygiene_hits.append(msg)
+
+              for m_em in CONSUMER_EMAIL_RE.finditer(line):
+                  local_part = m_em.group(1).lower()
+                  if local_part not in {"example", "user", "test", "noreply", "you", "yourname"}:
+                      msg = f"{loc}: consumer email address [consumer-email] (matched: `{sanitize_token(m_em.group(0))}`)"
+                      if is_fork:
+                          owner_review_advisories.append(msg)
+                      else:
+                          hygiene_hits.append(msg)
+
+              # Hashed public-boundary wording tokens (ALWAYS hard FAIL; zero restricted dictionary stored)
+              words = re.findall(r"[a-z0-9]+", line.lower())
+              wording_match = None
+              for w in words:
+                  if digest(w) in BOUNDARY_DIGESTS:
+                      wording_match = w
+                      break
+              if wording_match is None:
+                  for wi in range(len(words) - 1):
+                      pair = f"{words[wi]} {words[wi + 1]}"
+                      if digest(pair) in BOUNDARY_DIGESTS:
+                          wording_match = pair
+                          break
+              if wording_match is not None:
+                  hygiene_hits.append(
+                      f"{loc}: restricted internal public-wording token [public-boundary-term] (matched: `{sanitize_token(wording_match)}`)"
+                  )
+
+              # Unqualified math-call symbol check (module/attribute/namespace-qualified calls excluded)
+              for sym in MATH_CALL_RE.findall(line.lower()):
+                  if digest(sym) in BOUNDARY_DIGESTS:
+                      msg = f"{loc}: unqualified math-call symbol [math-call-symbol] (matched: `{sanitize_token(sym)}`)"
+                      if is_fork:
+                          owner_review_advisories.append(msg)
+                      else:
+                          hygiene_hits.append(msg)
+                      break
+
+          if diff_range:
+              patch_text = run_git(["-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", diff_range]) or ""
+              cur_file = None
+              cur_line = 0
+              for raw in patch_text.splitlines():
+                  if raw.startswith("+++ b/"):
+                      cur_file = raw[6:]
+                      continue
+                  if raw.startswith("@@ "):
+                      m_hunk = re.search(r"\+(\d+)", raw)
+                      cur_line = int(m_hunk.group(1)) - 1 if m_hunk else 0
+                      continue
+                  if raw.startswith("+") and not raw.startswith("+++"):
+                      cur_line += 1
+                      scan_line(f"{cur_file}:{cur_line}", raw[1:])
+
+          # Scan PR title, PR body, and PR commit messages (Note 4)
+          if pr_title.strip():
+              scan_line("PR_TITLE:1", pr_title)
+          for line_no, body_line in enumerate(pr_body.splitlines(), 1):
+              if body_line.strip():
+                  scan_line(f"PR_BODY:{line_no}", body_line)
+          if log_range:
+              commit_blob = run_git(["log", "--format=%h%x1f%B%x1e", log_range]) or ""
+              for entry in commit_blob.split("\x1e"):
+                  entry = entry.strip()
+                  if not entry or "\x1f" not in entry:
+                      continue
+                  csha, cmsg = entry.split("\x1f", 1)
+                  csha = csha.strip()
+                  for line_no, cline in enumerate(cmsg.splitlines(), 1):
+                      if cline.strip():
+                          scan_line(f"commit:{csha}:{line_no}", cline)
+
+          if hygiene_hits:
+              for hit in hygiene_hits[:15]:
+                  failures.append(f"Hygiene/Boundary: {hit}")
+              risk_flags.append(f"hygiene-violations ({len(hygiene_hits)})")
+              remediation.append("Remove all flagged secrets, personal local paths, and restricted internal tokens from the diff and PR metadata.")
+
+          if owner_review_advisories:
+              risk_flags.append(f"owner-review-advisories ({len(owner_review_advisories)})")
+              for adv in owner_review_advisories[:15]:
+                  advisories.append(f"Owner-Review Advisory: {adv}")
+
+          # 3. PR Template & Checklist Validation
+          checked_count = len(re.findall(r"-\s*\[[xX]\]", pr_body))
+          has_verify_section = bool(re.search(r"##\s+Verification Proof", pr_body, re.I))
+          checklist_status = "Complete"
+          if not pr_body.strip():
+              checklist_status = "Missing PR description"
+              msg = "PR description is empty; fill out PULL_REQUEST_TEMPLATE.md (verification command & boundary checklist)."
+              (failures if strict_tpl else advisories).append(msg)
+              if strict_tpl:
+                  remediation.append("Fill out PULL_REQUEST_TEMPLATE.md including Contributor Type and Verification Proof.")
+          elif checked_count < 3 or not has_verify_section:
+              checklist_status = f"Partial ({checked_count} checkbox(es) checked)"
+              msg = "PR checklist or Verification Proof section appears incomplete; please confirm verification and boundary checks."
+              (failures if strict_tpl else advisories).append(msg)
+              if strict_tpl:
+                  remediation.append("Check all applicable items in the PR Boundary & Hygiene Checklist and include Verification Proof.")
+
+          # 4. Determine Final Gate Status & Write Owner Assessment Summary
+          if failures:
+              gate_status = "FAIL"
+          elif advisories or owner_review_advisories:
+              gate_status = "PASS_WITH_ADVISORIES"
+          else:
+              gate_status = "PASS"
+
+          uniq_remediation = []
+          for step in remediation:
+              if step not in uniq_remediation:
+                  uniq_remediation.append(step)
+          uniq_remediation = uniq_remediation[:3]
+
+          packet_summary = "None (standard PR)"
+          if packet_data:
+              ref_tag = f" @ `{packet_base_ref[:12]}`" if packet_base_ref else ""
+              packet_summary = f"`{packet_data.get('taskId')}` (`{packet_data.get('tier')}` via `{packet_path}`{ref_tag})"
+          elif packet_id_ref:
+              packet_summary = f"`{packet_id_ref}` (no base-commit JSON packet file)"
+
+          if hygiene_hits:
+              hygiene_cell = f"FAIL ({len(hygiene_hits)} blocking finding(s))"
+          elif owner_review_advisories:
+              hygiene_cell = f"PASS ({len(owner_review_advisories)} fork owner-review advisory(s))"
+          else:
+              hygiene_cell = "PASS"
+
+          risk_str = ", ".join(sorted(set(risk_flags))[:10]) if risk_flags else "None detected"
+
+          lines = [
+              "## Owner Assessment Summary",
+              "",
+              f"> **Requires `{owner_handle}` review & approval before merge or publish.**",
+              "> Outside fork contributors are welcome; this check runs read-only with zero secrets.",
+              "",
+              "| Field | Value |",
+              "| --- | --- |",
+              f"| **Gate Status** | `{gate_status}` |",
+              f"| **Contributor Type** | {contributor_type} (`@{author}`) |",
+              f"| **Fork PR** | {'Yes' if is_fork else 'No'} |",
+              f"| **Task Packet** | {packet_summary} |",
+              f"| **Changed Files / Lines** | `{len(changed_files)}` file(s), `+{added_lines} / -{deleted_lines}` (`{total_changed_lines}` total) |",
+              f"| **Hygiene & Boundaries** | {hygiene_cell} |",
+              f"| **PR Checklist** | {checklist_status} |",
+              f"| **Risk Flags** | {risk_str} |",
+              "",
+          ]
+
+          if owner_review_advisories:
+              lines.append("### Owner-Review Advisories (Fork PR — Non-Blocking)")
+              lines.append(f"> Surfaced prominently for `{owner_handle}` review without hard-blocking external fork PRs:")
+              for item in owner_review_advisories[:15]:
+                  lines.append(f"- {item}")
+              lines.append("")
+
+          if changed_files:
+              lines.append("### Changed Files")
+              for fp in changed_files[:30]:
+                  lines.append(f"- `{fp}`")
+              if len(changed_files) > 30:
+                  lines.append(f"- *(+{len(changed_files) - 30} more files)*")
+              lines.append("")
+
+          if failures:
+              lines.append("### Blocking Gate Failures")
+              for item in failures[:20]:
+                  lines.append(f"- {item}")
+              lines.append("")
+
+          if advisories:
+              lines.append("### Advisories (Non-Blocking)")
+              for item in advisories[:15]:
+                  lines.append(f"- {item}")
+              lines.append("")
+
+          if uniq_remediation:
+              lines.append("### Next Actions (Max 3 Steps)")
+              for idx, act in enumerate(uniq_remediation, 1):
+                  lines.append(f"{idx}. {act}")
+              lines.append("")
+
+          summary_md = "\n".join(lines)
+          print(summary_md)
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary_md + "\n")
+
+          result_json = os.environ.get("CONTRIBUTION_GATE_JSON_OUT", "").strip()
+          if result_json:
+              with open(result_json, "w", encoding="utf-8") as fh:
+                  json.dump({
+                      "gateStatus": gate_status,
+                      "contributorType": contributor_type,
+                      "isFork": is_fork,
+                      "diffRange": diff_range,
+                      "changedFiles": changed_files,
+                      "addedLines": added_lines,
+                      "deletedLines": deleted_lines,
+                      "totalChangedLines": total_changed_lines,
+                      "hygieneHits": hygiene_hits,
+                      "ownerReviewAdvisories": owner_review_advisories,
+                      "failures": failures,
+                      "advisories": advisories,
+                      "riskFlags": sorted(set(risk_flags)),
+                      "remediation": uniq_remediation,
+                      "ownerHandle": owner_handle,
+                      "taskPacketId": packet_data.get("taskId") if packet_data else packet_id_ref,
+                      "taskPacketBaseRef": packet_base_ref,
+                  }, fh, indent=2)
+
+          sys.exit(1 if failures else 0)
+          PYEOF
+
+      - name: Run optional repo verification command
+        if: ${{ inputs.verify_command != '' }}
+        shell: bash
+        env:
+          VERIFY_CMD: ${{ inputs.verify_command }}
+        run: |
+          echo "Running repo-configured offline verify command..."
+          bash -eo pipefail -c "$VERIFY_CMD"

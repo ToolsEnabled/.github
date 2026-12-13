@@ -15,7 +15,7 @@ body:
         - TEHarness Connect / self-hosted relay
         - Hosted TECI / TE Orch API preview
         - Homebrew tap / installer (install.sh / install.ps1)
-        - Earlier open-source repo (TEAA, Fleet, ToolsEngine, Knowledge, Benchmarks)
+        - Earlier open-source repo (Fleet, ToolsEngine, Knowledge, Benchmarks)
         - Website or documentation
         - Something else
     validations:
@@ -70,10 +70,32 @@ body:
       label: Output of `teharness doctor` (optional)
       description: Optional, but very helpful. Review for anything private before pasting.
       render: text
+  - type: dropdown
+    id: difficulty-tier
+    attributes:
+      label: Estimated Fix Difficulty Tier (optional)
+      description: Helps triage into a bounded agent or contributor task packet.
+      options:
+        - unknown (maintainer will triage)
+        - starter-sub35b (<= 5 files, <= 250 changed lines, local verify command)
+        - standard (<= 12 files, <= 600 changed lines)
+        - frontier (multi-module or architectural)
+  - type: input
+    id: suspected-scope
+    attributes:
+      label: Suspected Files / Scope & Max Diff Budget (optional)
+      description: Repo-relative paths and suggested max files/lines if known.
+      placeholder: "e.g. src/example.js, tests/example.test.js (<= 2 files, <= 100 lines)"
+  - type: input
+    id: verify-command
+    attributes:
+      label: Local Verify Command (optional)
+      description: Deterministic offline command that reproduces or verifies the fix.
+      placeholder: "e.g. node --test tests/example.test.js"
   - type: checkboxes
     id: privacy
     attributes:
       label: Before you submit
       options:
-        - label: I removed passwords, tokens, API keys, cookies, and private keys from everything above.
+        - label: I removed passwords, tokens, API keys, cookies, personal paths/emails, and private keys from everything above.
           required: true
