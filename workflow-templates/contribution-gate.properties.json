@@ -1,0 +1,9 @@
+{
+  "name": "ToolsEnabled Contribution Gate",
+  "description": "Fork-safe pull request scope, hygiene, boundary, and Owner Assessment Summary gate.",
+  "iconName": "shield",
+  "categories": [
+    "Automation",
+    "Governance"
+  ]
+}

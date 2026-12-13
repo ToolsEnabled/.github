@@ -1,0 +1,4 @@
+# Every pull request to ToolsEnabled repositories routes to the repository owner
+# for final assessment and approval before merge or release.
+# Outside fork PRs are explicitly welcomed; owner review is required to merge.
+* @JoshuaPinckard

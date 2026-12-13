@@ -1,0 +1,251 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://toolsenabled.ai/schemas/task-packet/v1.0.0/task-packet.schema.json",
+  "title": "ToolsEnabled Bounded Agent Task Packet (v1)",
+  "description": "Versioned v1 contract defining safe scope, diff budgets, verification commands, stop conditions, and gate/approval policies for bounded agent and contributor tasks (including sub-35B models).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "taskId",
+    "repo",
+    "tier",
+    "allowedPaths",
+    "forbiddenPaths",
+    "maxFiles",
+    "maxChangedLines",
+    "verifyCommands",
+    "stopConditions",
+    "requiredGateLevel",
+    "ownerApprovalRequired",
+    "coauthorPolicy"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0",
+      "description": "Exact schema version for byte-for-byte cross-tool compatibility."
+    },
+    "taskId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,79}$",
+      "description": "Stable task identifier referenced in commit messages, PRs, and HALO catalogs."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+      "description": "Target GitHub repository in owner/name form (e.g. ToolsEnabled/teharness)."
+    },
+    "tier": {
+      "type": "string",
+      "enum": ["starter-sub35b", "standard", "frontier"],
+      "description": "Observable readiness tier: starter-sub35b (safe for models under 35B), standard, or frontier."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "description": "Concise one-line task title for HALO cards, GitHub issues, and prompts."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1200,
+      "description": "Bounded problem statement and expected outcome."
+    },
+    "allowedPaths": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!/)(?!.*\\.\\.).+$"
+      },
+      "description": "POSIX repo-relative path globs that the contributor or agent is permitted to modify or create."
+    },
+    "forbiddenPaths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!/)(?!.*\\.\\.).+$"
+      },
+      "description": "POSIX repo-relative path globs strictly off-limits (always takes precedence over allowedPaths)."
+    },
+    "maxFiles": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500,
+      "description": "Maximum number of added, modified, renamed, or deleted files permitted in the diff."
+    },
+    "maxChangedLines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "description": "Maximum total changed lines (added + deleted) permitted in the diff."
+    },
+    "verifyCommands": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Deterministic local verification commands (tests, linters, builds) that must exit 0."
+    },
+    "stopConditions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Explicit conditions that require immediate STOP_AND_ESCALATE instead of guessing or looping."
+    },
+    "requiredGateLevel": {
+      "type": "string",
+      "enum": ["commit", "pr", "publish"],
+      "description": "Minimum te-repo-gate level required before handing off this task."
+    },
+    "ownerApprovalRequired": {
+      "type": "boolean",
+      "description": "Whether owner (@JoshuaPinckard) assessment and approval receipt (G6) is required before merge/publish."
+    },
+    "coauthorPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["none", "optional", "required"],
+          "description": "Whether configured Co-authored-by trailer(s) are forbidden/omitted, optional, or mandatory."
+        },
+        "trailers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^Co-[Aa]uthored-[Bb]y: .+ <[^<>\\s@]+@[^<>\\s@]+>$"
+          },
+          "description": "Allowed or required Co-authored-by trailer lines (e.g. HALO / TESI attribution)."
+        },
+        "requireTaskIdInCommit": {
+          "type": "boolean",
+          "description": "When true (default), commit messages must reference taskId or linked issue."
+        },
+        "commitPrefixPattern": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional regex required on commit subject line."
+        }
+      },
+      "description": "Attribution and commit trailer policy checked by G5."
+    },
+    "acceptanceCriteria": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Observable pass/fail criteria for independent review (G4) and owner assessment (G6)."
+    },
+    "baseBranch": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target base branch for PRs (typically main)."
+    },
+    "branchPrefix": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Recommended feature branch prefix (e.g. agent/ or halo/)."
+    },
+    "issueNumber": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional linked GitHub issue number."
+    },
+    "issueUrl": {
+      "type": "string",
+      "format": "uri",
+      "description": "Optional linked GitHub issue URL."
+    },
+    "haloProjectSlug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,79}$",
+      "description": "Optional HALO catalog project slug."
+    },
+    "repoVisibility": {
+      "type": "string",
+      "enum": ["public", "private"],
+      "description": "Explicit repository visibility override when remote metadata is unavailable offline."
+    },
+    "ownerHandle": {
+      "type": "string",
+      "pattern": "^@[A-Za-z0-9-]+$",
+      "description": "Repository owner handle responsible for final assessment and approval (default @JoshuaPinckard)."
+    },
+    "allowLockfiles": {
+      "type": "boolean",
+      "description": "Whether edits to lockfiles (package-lock.json, yarn.lock, pnpm-lock.yaml, Cargo.lock, poetry.lock, uv.lock) are permitted."
+    },
+    "allowBinaryFiles": {
+      "type": "boolean",
+      "description": "Whether binary file additions or modifications are permitted."
+    },
+    "maxVerifyTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 5,
+      "maximum": 1800,
+      "description": "Per-command timeout in seconds for G3 verifyCommands (default 180)."
+    },
+    "maxFailedAttempts": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5,
+      "description": "Consecutive gate failure count after which weak agents must STOP_AND_ESCALATE (default 2)."
+    },
+    "gateCommand": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Suggested te-repo-gate CLI invocation for internal agents."
+    },
+    "contributorPolicy": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 400,
+      "description": "Human-readable contributor policy summary displayed in HALO and PR templates."
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 800,
+      "description": "Optional concise implementation guardrails or hints."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "tier": {
+            "const": "starter-sub35b"
+          }
+        },
+        "required": ["tier"]
+      },
+      "then": {
+        "properties": {
+          "maxFiles": {
+            "maximum": 5
+          },
+          "maxChangedLines": {
+            "maximum": 250
+          },
+          "verifyCommands": {
+            "maxItems": 3
+          }
+        }
+      }
+    }
+  ]
+}

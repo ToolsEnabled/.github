@@ -1,0 +1,93 @@
+name: Small-Agent Bounded Task
+description: Define a tightly scoped task packet safe for human contributors and <35B coding agents.
+title: "[task] "
+labels: ["good first issue", "starter-sub35b", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to define a bounded task aligned with [`schemas/task-packet.schema.json`](https://github.com/ToolsEnabled/.github/blob/main/schemas/task-packet.schema.json).
+        External contributors and human-supervised agents are welcome; every PR requires `@JoshuaPinckard` assessment and approval.
+        **Never paste passwords, tokens, API keys, cookies, or private keys here.**
+  - type: input
+    id: task-id
+    attributes:
+      label: Task Packet ID
+      description: Stable identifier matching `^[A-Za-z0-9][A-Za-z0-9._-]{1,79}$`.
+      placeholder: TE-KNOWLEDGE-001
+    validations:
+      required: true
+  - type: dropdown
+    id: difficulty-tier
+    attributes:
+      label: Difficulty Tier
+      description: Observable readiness tier. `starter-sub35b` enforces <= 5 files, <= 250 changed lines, and <= 3 local verify commands.
+      options:
+        - starter-sub35b
+        - standard
+        - frontier
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Bounded Problem & Expected Outcome
+      description: Describe the exact change and observable acceptance criteria.
+    validations:
+      required: true
+  - type: textarea
+    id: allowed-paths
+    attributes:
+      label: Allowed Paths (`allowedPaths`)
+      description: One POSIX repo-relative file or glob per line. Contributors and agents may edit ONLY these paths.
+      placeholder: |
+        src/example.js
+        tests/example.test.js
+    validations:
+      required: true
+  - type: textarea
+    id: forbidden-paths
+    attributes:
+      label: Forbidden Paths (`forbiddenPaths`)
+      description: One POSIX repo-relative path or glob per line (overrides `allowedPaths`).
+      value: |
+        .github/**
+        LICENSE
+        SECURITY.md
+        package-lock.json
+  - type: input
+    id: max-diff-budget
+    attributes:
+      label: Max Diff Budget (`maxFiles` / `maxChangedLines`)
+      description: Hard cap on files touched and total added + deleted lines (`<= 5 files / <= 250 lines` for `starter-sub35b`).
+      placeholder: "maxFiles: 2, maxChangedLines: 120"
+    validations:
+      required: true
+  - type: textarea
+    id: verify-command
+    attributes:
+      label: Deterministic Verify Command(s) (`verifyCommands`)
+      description: Exact offline local command(s) that must exit 0 (max 3 for `starter-sub35b`).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: stop-conditions
+    attributes:
+      label: Hard Stop Conditions (`stopConditions`)
+      description: Conditions under which an agent must immediately STOP_AND_ESCALATE.
+      value: |
+        - Required change touches any file outside allowedPaths or inside forbiddenPaths
+        - Diff exceeds maxFiles or maxChangedLines
+        - Verify command fails after 2 repair attempts
+    validations:
+      required: true
+  - type: checkboxes
+    id: governance-attestation
+    attributes:
+      label: Governance & Review
+      options:
+        - label: No secrets, personal paths/emails, private IPs, or proprietary server-side internals are included.
+          required: true
+        - label: Understood that external PRs are welcome and every PR requires `@JoshuaPinckard` owner assessment and approval before merge.
+          required: true

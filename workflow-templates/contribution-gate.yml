@@ -1,0 +1,23 @@
+name: Contribution Gate
+
+# Thin per-repository caller invoking ToolsEnabled's reusable contribution gate.
+# Safe for external fork pull requests: strictly read-only permissions, zero secrets.
+# Replace $default-branch with your default branch name (e.g. main) if copying manually.
+
+on:
+  pull_request:
+    branches:
+      - $default-branch
+
+permissions:
+  contents: read
+
+jobs:
+  contribution-gate:
+    uses: ToolsEnabled/.github/.github/workflows/contribution-gate.yml@main
+    with:
+      owner_handle: "@JoshuaPinckard"
+      default_max_files: 25
+      default_max_changed_lines: 1500
+      strict_pr_template: false
+      require_task_packet: false
